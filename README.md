@@ -27,10 +27,12 @@ and hand inspectors a signed binder they can verify on the spot.
 | API | Node.js 20+, Express 5 (ES modules) |
 | Frontend | React 19, Vite, Tailwind CSS 4, react-map-gl + Mapbox GL |
 | Data | NYC Open Data (Socrata) for parks; Redis (optional) for the idempotency locks |
-| Tests | Vitest + Supertest (51 tests) |
+| Tests | Vitest + Supertest (55 tests) |
 
 ```
 index.js                    starts the server, serves the built frontend
+api/index.js                Vercel serverless entry (same API)
+server-setup.js             builds the app from environment variables
 app.js                      builds the API (dependencies passed in, for tests)
 routes/                     checkin, onboarding, permits
 services/
@@ -99,6 +101,20 @@ npm run dev:web             # frontend on :5173
 | `VAULT_SECRET` | In production | Signs inspector binders. Without it, local runs use a random secret, and binders stop verifying after a restart. |
 | `REDIS_URL` | No | Shares idempotency locks across servers. Without it, locks are in memory. |
 | `VITE_MAPBOX_TOKEN` | No | Public Mapbox token for the 3D map (read at build time). |
+
+## Deploy on Vercel
+
+`vercel.json` builds the frontend into `web/dist` and sends every `/api/*`
+request to one serverless function (`api/index.js`), which runs the same
+Express app as `npm start`.
+
+1. In Vercel, import the repository (or connect it under **Settings → Git**).
+2. Under **Settings → Environment Variables**, add `VAULT_SECRET` (and
+   optionally `VITE_MAPBOX_TOKEN`, `REDIS_URL`).
+3. Deploy. Check `/api/health`, which should return `{"status":"ok"}`.
+
+On Vercel, check-in counts and idempotency locks are per function instance
+unless `REDIS_URL` is set.
 
 ## Tests
 
