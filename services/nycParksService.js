@@ -1,4 +1,5 @@
-// NYC Open Data (Socrata) dataset of NYC Parks properties.
+// NYC Open Data (Socrata) dataset "Parks Permit Areas": the bookable event
+// areas inside each park (lawns, plazas, sidewalks...).
 const DATASET_URL =
   process.env.NYC_PARKS_DATASET_URL || 'https://data.cityofnewyork.us/resource/c5vm-g2dk.json';
 
@@ -20,9 +21,11 @@ export function parseBorough(input) {
   return Object.hasOwn(BOROUGHS, code) ? code : null;
 }
 
-/** Lists NYC Parks properties in a borough (code from BOROUGHS). */
+/** Lists NYC Parks permit areas in a borough (code from BOROUGHS). */
 export async function discoverNycParkSpaces(boroughCode, { limit = 10, fetchImpl = fetch } = {}) {
   const params = new URLSearchParams({
+    // Skip the large multipolygon geometry column.
+    $select: 'system,omppropid,gispropnum,name,propertyname,areatype,acres,zipcode',
     $where: `upper(borough)='${boroughCode}'`, // safe: boroughCode is one of BOROUGHS' keys
     $limit: String(Math.min(Math.max(Number(limit) || 10, 1), 50)),
   });
@@ -40,11 +43,13 @@ export async function discoverNycParkSpaces(boroughCode, { limit = 10, fetchImpl
   }
 
   const parks = await response.json();
-  return parks.map((park) => ({
-    locationId: park.gispropnum || park.objectid || null,
-    parkName: park.name311 || park.signname || park.name || 'NYC Parks property',
+  return parks.map((area) => ({
+    locationId: area.system || area.omppropid || null, // unique per permit area
+    parkName: area.propertyname || area.name || 'NYC Parks property',
+    areaName: area.name || null,
     borough: BOROUGHS[boroughCode],
-    type: park.typecategory || null,
-    acres: park.acres ? Number(park.acres) : null,
+    type: area.areatype || null,
+    acres: area.acres ? Math.round(Number(area.acres) * 100) / 100 : null,
+    zipcode: area.zipcode || null,
   }));
 }

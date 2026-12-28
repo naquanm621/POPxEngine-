@@ -111,7 +111,10 @@ describe('park discovery', () => {
   const okFetch = () =>
     vi.fn(async () => ({
       ok: true,
-      json: async () => [{ gispropnum: 'M098', name311: 'Washington Square Park', typecategory: 'Flagship Park', acres: '9.75' }],
+      // Shape of a real row from the dataset (geometry left out).
+      json: async () => [
+        { system: 'B073-EVENTAREA-3256', omppropid: 'B073-ZN08', gispropnum: 'B073', name: 'Parkside Avenue Sidewalks', propertyname: 'Prospect Park', areatype: 'Sidewalk', acres: '1.11317621', zipcode: '11215' },
+      ],
     }));
 
   it('maps NYC Open Data results', async () => {
@@ -119,11 +122,13 @@ describe('park discovery', () => {
     const res = await request(makeApp(fetchImpl)).get('/api/permits/nyc/discover?borough=m');
     expect(res.status).toBe(200);
     expect(res.body.spaces[0]).toEqual({
-      locationId: 'M098',
-      parkName: 'Washington Square Park',
+      locationId: 'B073-EVENTAREA-3256',
+      parkName: 'Prospect Park',
+      areaName: 'Parkside Avenue Sidewalks',
       borough: 'Manhattan',
-      type: 'Flagship Park',
-      acres: 9.75,
+      type: 'Sidewalk',
+      acres: 1.11,
+      zipcode: '11215',
     });
     const url = new URL(fetchImpl.mock.calls[0][0]);
     expect(url.searchParams.get('$where')).toBe("upper(borough)='M'");

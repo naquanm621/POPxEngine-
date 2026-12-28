@@ -93,11 +93,13 @@ export default function PermitPlanner() {
             {parks.map((p) => (
               <li key={p.locationId ?? p.parkName}>
                 <button
-                  onClick={() => setForm({ ...form, parkName: p.parkName })}
+                  onClick={() => setForm({ ...form, parkName: p.areaName ? `${p.parkName}: ${p.areaName}` : p.parkName })}
                   className="w-full text-left px-3 py-2 rounded-lg bg-[#0e0e0e] border border-[#3a494b] hover:border-[#00f3ff] text-sm"
                 >
                   <span className="text-white font-semibold">{p.parkName}</span>
-                  <span className="text-[#b9cacb]"> · {p.type ?? 'Park'}{p.acres ? ` · ${p.acres} acres` : ''}</span>
+                  <span className="text-[#b9cacb]">
+                    {p.areaName ? ` · ${p.areaName}` : ''} · {p.type ?? 'Area'}{p.acres ? ` · ${p.acres} acres` : ''}
+                  </span>
                 </button>
               </li>
             ))}
@@ -111,7 +113,7 @@ export default function PermitPlanner() {
             <input id="event-name" required value={form.eventName} onChange={set('eventName')} className={inputClass} />
           </Field>
           <Field id="park-name" label="Park">
-            <input id="park-name" value={form.parkName} onChange={set('parkName')} placeholder="Pick one above or type it" className={inputClass} />
+            <input id="park-name" value={form.parkName} onChange={set('parkName')} placeholder="Pick an area above or type a park" className={inputClass} />
           </Field>
           <div className="grid grid-cols-2 gap-4">
             <Field id="event-date" label="Date">

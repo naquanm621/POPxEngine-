@@ -8,7 +8,8 @@ and hand inspectors a signed binder they can verify on the spot.
 
 - **Guest check-in**: guests enter a name and an email or phone number and get
   a door pass with a random claim ID. A live count updates per event.
-- **Permit planner**: search NYC Parks properties by borough (NYC Open Data),
+- **Permit planner**: search NYC Parks permit areas by borough (the "Parks
+  Permit Areas" dataset on NYC Open Data),
   then build a **permit packet**: special-event permit, lead time, insurance
   minimums, and sound, structure and vending permits, each marked ok, warning,
   required or blocked, with links to the official NYC portals.
