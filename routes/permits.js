@@ -1,136 +1,69 @@
 import express from 'express';
-import { discoverNycParkSpaces, validateNycInsuranceRequirements } from '../services/nycParksService.js';
-import { submitNycParksPermitAgent } from '../services/permitAgentService.js';
-import { generateInspectorBinder, verifyVaultHash } from '../services/receiptsVaultService.js';
+import { discoverNycParkSpaces, parseBorough, UpstreamError, BOROUGHS } from '../services/nycParksService.js';
+import { evaluateCompliance } from '../services/permitRules.js';
+import { buildPermitPacket } from '../services/permitPacketService.js';
+import { generateInspectorBinder, verifySignature } from '../services/receiptsVaultService.js';
 
-const router = express.Router();
+export function permitsRouter({ vaultSecret, fetchImpl }) {
+  const router = express.Router();
 
-// 1. Discover Parks by Borough
-router.get('/nyc/discover', async (req, res) => {
-  const { borough } = req.query;
-  if (!borough) {
-    return res.status(400).json({ error: 'Borough parameter is required (e.g., M, B, Q, X, R)' });
-  }
-
-  try {
-    const spaces = await discoverNycParkSpaces(borough);
-    return res.status(200).json({ status: 'SUCCESS', spaces });
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-// 2. Validate Event Parameters & Insurance Checklist
-router.post('/nyc/evaluate-compliance', async (req, res) => {
-  const { expectedAttendance, leadTimeDays, insurance } = req.body;
-
-  const complianceRules = {
-    requiresSpecialEventPermit: expectedAttendance > 20,
-    leadTimeCompliant: leadTimeDays >= 21,
-    leadTimeWarning: leadTimeDays < 30 ? 'NYC Parks recommends 30+ days for guaranteed processing.' : null,
-  };
-
-  let insuranceValidation = null;
-  if (insurance) {
-    insuranceValidation = validateNycInsuranceRequirements(
-      insurance.perOccurrence,
-      insurance.aggregate,
-      insurance.cityNamedAdditionalInsured
-    );
-  }
-
-  return res.status(200).json({
-    status: 'EVALUATED',
-    rules: complianceRules,
-    insuranceValidation,
+  // 1. Find NYC Parks properties in a borough.
+  router.get('/nyc/discover', async (req, res) => {
+    const borough = parseBorough(req.query.borough);
+    if (!borough) {
+      return res.status(400).json({
+        error: `borough must be one of ${Object.keys(BOROUGHS).join(', ')}`,
+        boroughs: BOROUGHS,
+      });
+    }
+    try {
+      const spaces = await discoverNycParkSpaces(borough, { limit: req.query.limit, fetchImpl });
+      return res.json({ status: 'SUCCESS', spaces });
+    } catch (err) {
+      if (err instanceof UpstreamError) return res.status(502).json({ error: err.message });
+      throw err;
+    }
   });
-});
 
-// 3. Autonomous Permit Submission Endpoint (Playwright Agent)
-router.post('/nyc/submit-autonomous', async (req, res) => {
-  const { userEmail, userPassword, eventData } = req.body;
+  // 2. Check attendance, lead time and insurance against the rules.
+  router.post('/nyc/evaluate-compliance', (req, res) => {
+    const result = evaluateCompliance(req.body);
+    if (result.errors) return res.status(400).json({ errors: result.errors });
+    return res.json({ status: 'EVALUATED', ...result });
+  });
 
-  if (!userEmail || !userPassword || !eventData) {
-    return res.status(400).json({ error: 'Missing required credentials or event metadata.' });
-  }
+  // 3. Build the permit packet the organizer takes to the city's portal.
+  //    (This replaced an endpoint that took the user's city password, filled
+  //    a form on a government site and reported a made-up reference number.)
+  router.post('/nyc/permit-packet', (req, res) => {
+    const packet = buildPermitPacket(req.body);
+    if (packet.errors) return res.status(400).json({ errors: packet.errors });
+    return res.json(packet);
+  });
 
-  try {
-    const agentResult = await submitNycParksPermitAgent({
-      userEmail,
-      userPassword,
-      eventData,
+  // 4. Sign an inspector binder.
+  router.post('/nyc/inspector-vault', (req, res) => {
+    const { eventData, permits } = req.body ?? {};
+    if (!eventData?.eventId) {
+      return res.status(400).json({ error: 'eventData.eventId is required.' });
+    }
+    return res.status(201).json({ status: 'SIGNED', binder: generateInspectorBinder(eventData, permits, vaultSecret) });
+  });
+
+  // 5. Check a binder on site: was it issued by us, and is it unchanged?
+  router.post('/nyc/verify-vault', (req, res) => {
+    const { payload, signature } = req.body ?? {};
+    if (!payload || typeof payload !== 'object' || !signature) {
+      return res.status(400).json({ error: 'payload and signature are required.' });
+    }
+    const verified = verifySignature(payload, signature, vaultSecret);
+    return res.json({
+      verified,
+      message: verified
+        ? 'Signature valid: this binder was issued by PopEngine and has not been changed.'
+        : 'Signature invalid: this binder was changed or was not issued by PopEngine.',
     });
+  });
 
-    return res.status(200).json({
-      message: 'Agent successfully completed municipal submission without leaving PopEngine.',
-      referenceId: agentResult.referenceId,
-      portal: 'NYC Parks E-Apply',
-      timestamp: agentResult.submittedAt,
-    });
-  } catch (error) {
-    return res.status(500).json({ error: error.message });
-  }
-});
-
-// 4. Generate Lock-Screen Inspector Binder (Receipts Vault)
-router.post('/nyc/inspector-vault', async (req, res) => {
-  const { userId, userEmail, eventData, permits } = req.body;
-
-  if (!eventData || !eventData.eventId) {
-    return res.status(400).json({ error: 'Missing required event metadata.' });
-  }
-
-  try {
-    const binderPayload = {
-      owner: { userId, userEmail },
-      ...eventData
-    };
-
-    const binder = generateInspectorBinder(binderPayload, permits);
-    return res.status(200).json({ status: 'SUCCESS', binder });
-  } catch (error) {
-    return res.status(500).json({ error: error.message });
-  }
-});
-
-// 5. Verify Cryptographic SHA-256 Non-Repudiation Proof On-Site
-router.post('/nyc/verify-vault', async (req, res) => {
-  const { rawData, hashToVerify } = req.body;
-
-  if (!rawData || !hashToVerify) {
-    return res.status(400).json({ error: 'Missing rawData or hashToVerify parameters.' });
-  }
-
-  try {
-    const isValid = verifyVaultHash(rawData, hashToVerify);
-    return res.status(200).json({
-      verified: isValid,
-      message: isValid ? 'Cryptographic timestamp and payload verified.' : 'Hash mismatch! File may be altered.'
-    });
-  } catch (error) {
-    return res.status(500).json({ error: error.message });
-  }
-});
-
-// 6. Real-Time Permit Progress & Stage Tracker
-router.get('/status/:permitId', async (req, res) => {
-  const { permitId } = req.params;
-
-  const permitProgress = {
-    permitId,
-    eventId: 'POP_NYC_01',
-    currentStage: 'SUBMITTED', // DRAFT | EVALUATED | SUBMITTED | UNDER_REVIEW | APPROVED_VAULTED
-    progressPercent: 60,
-    history: [
-      { stage: 'DRAFT', completed: true },
-      { stage: 'EVALUATED', completed: true },
-      { stage: 'SUBMITTED', completed: true },
-      { stage: 'UNDER_REVIEW', completed: false },
-      { stage: 'APPROVED_VAULTED', completed: false }
-    ]
-  };
-
-  return res.status(200).json({ success: true, progress: permitProgress });
-});
-
-export default router;
+  return router;
+}

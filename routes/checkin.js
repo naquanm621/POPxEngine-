@@ -1,50 +1,55 @@
 import express from 'express';
 import crypto from 'crypto';
 
-const router = express.Router();
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE = /^\+?[\d\s().-]{7,20}$/;
 
-// Simulated Redis / In-Memory Live Sync
-let liveCheckInCount = 1402; 
+export function checkinRouter() {
+  const router = express.Router();
 
-router.post('/guest-checkin', async (req, res) => {
-  try {
-    const { name, contact, eventId = 'POP_NYC_01', zone = 'LOUNGE_01' } = req.body;
+  // Live counts per event. In memory: resets on restart, and each server
+  // instance counts separately. A real deployment would keep this in Redis.
+  const counts = new Map();
 
-    if (!name || !contact) {
-      return res.status(400).json({ error: 'Name and contact (Email/SMS) are required.' });
+  router.post('/guest-checkin', (req, res) => {
+    const { name, contact, eventId = 'POP_NYC_01', zone = 'LOUNGE_01' } = req.body ?? {};
+
+    if (typeof name !== 'string' || !name.trim() || name.length > 80) {
+      return res.status(400).json({ error: 'A name (up to 80 characters) is required.' });
+    }
+    const cleanContact = typeof contact === 'string' ? contact.trim() : '';
+    if (!EMAIL.test(cleanContact) && !PHONE.test(cleanContact)) {
+      return res.status(400).json({ error: 'Enter a valid email address or phone number.' });
     }
 
-    liveCheckInCount += 1;
+    const liveCount = (counts.get(eventId) ?? 0) + 1;
+    counts.set(eventId, liveCount);
 
-    const passHash = crypto
-      .createHash('sha256')
-      .update(`${name}:${contact}:${Date.now()}`)
-      .digest('hex')
-      .substring(0, 8)
-      .toUpperCase();
+    // Random, not derived from the guest's details: a pass ID shouldn't be
+    // guessable from someone's name and email.
+    const passId = `POP-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
-    const guestPass = {
-      passId: `POP-${passHash}`,
-      name,
-      contact,
-      eventId,
-      zone,
-      timestamp: new Date().toISOString(),
-      status: 'VERIFIED'
-    };
-
-    console.log(`[CHECK-IN] New guest registered: ${name} (${passHash}) | Total: ${liveCheckInCount}`);
+    // No name or contact in the logs: they're personal data.
+    console.log(`[CHECK-IN] ${eventId} pass ${passId} | total ${liveCount}`);
 
     return res.status(201).json({
       success: true,
-      message: 'Check-in successful',
-      guestPass,
-      liveCount: liveCheckInCount
+      guestPass: {
+        passId,
+        name: name.trim(),
+        eventId,
+        zone,
+        timestamp: new Date().toISOString(),
+        status: 'CHECKED_IN',
+      },
+      liveCount,
     });
-  } catch (error) {
-    console.error('Check-in error:', error);
-    return res.status(500).json({ error: 'Internal server error during check-in.' });
-  }
-});
+  });
 
-export default router;
+  router.get('/stats', (req, res) => {
+    const eventId = String(req.query.eventId ?? 'POP_NYC_01');
+    res.json({ eventId, liveCount: counts.get(eventId) ?? 0 });
+  });
+
+  return router;
+}

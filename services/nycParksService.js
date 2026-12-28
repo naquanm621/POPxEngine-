@@ -1,52 +1,50 @@
-import fetch from 'node-fetch';
+// NYC Open Data (Socrata) dataset of NYC Parks properties.
+const DATASET_URL =
+  process.env.NYC_PARKS_DATASET_URL || 'https://data.cityofnewyork.us/resource/c5vm-g2dk.json';
 
-const NYC_PARKS_PERMIT_AREAS_ENDPOINT = 'https://data.cityofnewyork.us/resource/c5vm-g2dk.json';
+// The only values we ever put in the query. Anything else is rejected, so
+// user input can't change the query (the old code pasted the raw string
+// into $where, which allowed SoQL injection).
+export const BOROUGHS = {
+  M: 'Manhattan',
+  B: 'Brooklyn',
+  Q: 'Queens',
+  X: 'Bronx',
+  R: 'Staten Island',
+};
 
-/**
- * Discovers available NYC Park permit zones filtered by borough and capacity needs
- */
-export async function discoverNycParkSpaces(borough, limit = 10) {
-  try {
-    const formattedBorough = borough.trim().toUpperCase();
-    const queryUrl = `${NYC_PARKS_PERMIT_AREAS_ENDPOINT}?$where=upper(borough)='${formattedBorough}'&$limit=${limit}`;
+export class UpstreamError extends Error {}
 
-    const response = await fetch(queryUrl);
-    if (!response.ok) {
-      throw new Error(`NYC Open Data API returned status: ${response.status}`);
-    }
-
-    const parkZones = await response.json();
-    return parkZones.map((park) => ({
-      locationId: park.gispropnum || park.objectid,
-      parkName: park.name || 'NYC Park Zone',
-      borough: park.borough,
-      type: park.typecategory || 'Special Event Area',
-      acres: park.acres || 'N/A',
-    }));
-  } catch (error) {
-    console.error('[NYC Parks Discovery Error]', error);
-    throw error;
-  }
+export function parseBorough(input) {
+  const code = String(input ?? '').trim().toUpperCase();
+  return Object.hasOwn(BOROUGHS, code) ? code : null;
 }
 
-/**
- * Validates NYC Parks Insurance Minimums ($1M per occurrence / $2M aggregate)
- */
-export function validateNycInsuranceRequirements(coveragePerOccurrence, aggregateCoverage, includesCityAddInsured) {
-  const errors = [];
+/** Lists NYC Parks properties in a borough (code from BOROUGHS). */
+export async function discoverNycParkSpaces(boroughCode, { limit = 10, fetchImpl = fetch } = {}) {
+  const params = new URLSearchParams({
+    $where: `upper(borough)='${boroughCode}'`, // safe: boroughCode is one of BOROUGHS' keys
+    $limit: String(Math.min(Math.max(Number(limit) || 10, 1), 50)),
+  });
 
-  if (coveragePerOccurrence < 1000000) {
-    errors.push('General Liability must be at least $1,000,000 per occurrence.');
+  let response;
+  try {
+    response = await fetchImpl(`${DATASET_URL}?${params}`, { signal: AbortSignal.timeout(8000) });
+  } catch (err) {
+    throw new UpstreamError(
+      err.name === 'TimeoutError' ? 'NYC Open Data took too long to answer.' : 'NYC Open Data is unreachable right now.',
+    );
   }
-  if (aggregateCoverage < 2000000) {
-    errors.push('Aggregate coverage must be at least $2,000,000.');
-  }
-  if (!includesCityAddInsured) {
-    errors.push('The "City of New York" must be explicitly listed as an Additional Insured.');
+  if (!response.ok) {
+    throw new UpstreamError(`NYC Open Data returned status ${response.status}.`);
   }
 
-  return {
-    isCompliant: errors.length === 0,
-    errors,
-  };
+  const parks = await response.json();
+  return parks.map((park) => ({
+    locationId: park.gispropnum || park.objectid || null,
+    parkName: park.name311 || park.signname || park.name || 'NYC Parks property',
+    borough: BOROUGHS[boroughCode],
+    type: park.typecategory || null,
+    acres: park.acres ? Number(park.acres) : null,
+  }));
 }

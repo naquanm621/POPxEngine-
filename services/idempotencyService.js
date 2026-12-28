@@ -1,120 +1,87 @@
 import crypto from 'crypto';
-import Redis from 'ioredis';
 
-const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', {
-  maxRetriesPerRequest: 3,
-  retryStrategy(times) {
-    return Math.min(times * 50, 2000);
-  },
-});
+const LOCK_TTL_SEC = 30;
+const COMPLETED_TTL_SEC = 24 * 60 * 60;
 
-redis.on('error', (err) => {
-  console.error('[Redis Error]', err);
-});
+// Thrown for bad input, so the route can answer 400 instead of 500.
+export class ValidationError extends Error {}
 
-// Atomic Lua Script: Only release lock if token matches
-const RELEASE_LOCK_LUA = `
-  if redis.call("get", KEYS[1]) == ARGV[1] then
-    return redis.call("del", KEYS[1])
-  else
-    return 0
-  end
-`;
-
-// Atomic Lua Script: Transition from PROCESSING to COMPLETED if token matches
-const COMPLETE_EVENT_LUA = `
-  if redis.call("get", KEYS[1]) == ARGV[1] then
-    return redis.call("set", KEYS[1], "COMPLETED", "EX", ARGV[2])
-  else
-    return 0
-  end
-`;
-
-function normalizePayload(userId, eventData) {
-  if (!userId || typeof userId !== 'string' || !userId.trim()) {
-    throw new Error('Invalid or missing userId');
+// Two submissions that mean the same event must produce the same hash, so
+// trim and lower-case the title and fix the amount to 2 decimals.
+export function normalizePayload(userId, eventData) {
+  if (typeof userId !== 'string' || !userId.trim()) {
+    throw new ValidationError('Invalid or missing userId');
   }
   if (!eventData || typeof eventData !== 'object') {
-    throw new Error('Invalid eventData payload');
+    throw new ValidationError('Invalid eventData payload');
   }
   if (typeof eventData.title !== 'string' || !eventData.title.trim()) {
-    throw new Error('Invalid or missing event title');
+    throw new ValidationError('Invalid or missing event title');
   }
 
-  const normalizedAmount = Number(eventData.amount || 0);
-  const dateStr = String(eventData.date).trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    throw new Error('Invalid date: must be in YYYY-MM-DD format');
+  const amount = Number(eventData.amount ?? 0);
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new ValidationError('Invalid amount: must be a non-negative number');
+  }
+
+  const date = String(eventData.date ?? '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) {
+    throw new ValidationError('Invalid date: must be a real date in YYYY-MM-DD format');
   }
 
   return {
     userId: userId.trim(),
     title: eventData.title.trim().toLowerCase(),
-    amount: normalizedAmount.toFixed(2),
-    date: dateStr,
+    amount: amount.toFixed(2),
+    date,
   };
 }
 
-function generateHash(payload) {
+function hashPayload(payload) {
   return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
-export async function executeIdempotentTask(userId, rawPayload, taskCallback) {
+/**
+ * Runs `task` at most once per unique (user, event) payload, even if the
+ * same submission arrives twice at the same moment (double-click, retry,
+ * two servers).
+ */
+export async function executeIdempotentTask(store, userId, rawPayload, task) {
   const normalized = normalizePayload(userId, rawPayload);
-  const eventHash = generateHash(normalized);
-  
-  // Cluster-friendly hash tag {userId}
-  const idempotencyKey = `idempotency:{${normalized.userId}}:${eventHash}`;
+
+  // {userId} is a Redis Cluster hash tag: all of a user's keys land on one node.
+  const key = `idempotency:{${normalized.userId}}:${hashPayload(normalized)}`;
   const lockToken = `lock:${crypto.randomUUID()}`;
 
-  // 1. Attempt atomic lock acquisition (30-second TTL)
-  const acquired = await redis.set(idempotencyKey, lockToken, 'NX', 'EX', 30);
-
-  if (!acquired) {
-    const currentState = await redis.get(idempotencyKey);
-
-    if (currentState === null) {
-      return {
-        status: 'TRANSIENT_COLLISION',
-        message: 'Lock is currently held, but state metadata is absent. Retry with backoff.',
-      };
+  // 1. Try to take the lock. Only one caller can win this.
+  if (!(await store.acquire(key, lockToken, LOCK_TTL_SEC))) {
+    const state = await store.get(key);
+    if (state === null) {
+      // The lock expired between our two calls.
+      return { status: 'TRANSIENT_COLLISION', message: 'Lock just expired. Retry with backoff.' };
     }
-
-    if (currentState === 'COMPLETED') {
-      return {
-        status: 'COMPLETED',
-        message: 'Event has already been successfully processed.',
-      };
+    if (state === 'COMPLETED') {
+      return { status: 'COMPLETED', message: 'Event has already been successfully processed.' };
     }
-
-    return {
-      status: 'IN_PROGRESS',
-      message: 'Event submission is actively processing by another worker.',
-    };
+    return { status: 'IN_PROGRESS', message: 'This event is already being processed.' };
   }
 
   try {
-    // 2. Perform business logic
-    const result = await taskCallback(normalized);
+    // 2. Do the work.
+    const data = await task(normalized);
 
-    // 3. Mark completed atomically (24-hour TTL)
-    const completed = await redis.eval(COMPLETE_EVENT_LUA, 1, idempotencyKey, lockToken, 86400);
-    if (!completed) {
-      console.warn(`[Lock Steal Warning] Execution exceeded 30s TTL for key: ${idempotencyKey}`);
+    // 3. Mark it done, so repeats within 24h are ignored.
+    if (!(await store.completeIfOwner(key, lockToken, COMPLETED_TTL_SEC))) {
+      console.warn(`[Idempotency] Task outlived its ${LOCK_TTL_SEC}s lock: ${key}`);
     }
-
-    return {
-      status: 'SUCCESS',
-      data: result,
-    };
+    return { status: 'SUCCESS', data };
   } catch (err) {
-    // 4. Cleanup lock on failure
+    // 4. On failure, free the lock so the user can retry right away.
     try {
-      await redis.eval(RELEASE_LOCK_LUA, 1, idempotencyKey, lockToken);
+      await store.releaseIfOwner(key, lockToken);
     } catch (cleanupErr) {
-      console.error(`[Cleanup Error] Failed to release key ${idempotencyKey}:`, cleanupErr);
+      console.error(`[Idempotency] Failed to release ${key}:`, cleanupErr);
     }
-
     throw err;
   }
 }

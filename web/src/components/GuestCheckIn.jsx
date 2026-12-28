@@ -1,30 +1,33 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
+import { api } from '../api.js';
 
 export default function GuestCheckIn() {
   const [formData, setFormData] = useState({ name: '', contact: '' });
   const [pass, setPass] = useState(null);
+  const [liveCount, setLiveCount] = useState(null);
+  const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setLoading(true);
+    setError('');
 
     try {
-      const res = await fetch('/api/checkin/guest-checkin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData)
-      });
-      const data = await res.json();
-
-      if (data.success) {
-        setPass(data.guestPass);
-      }
+      const data = await api('/checkin/guest-checkin', { method: 'POST', body: formData });
+      setPass(data.guestPass);
+      setLiveCount(data.liveCount);
     } catch (err) {
-      console.error('Check-in error:', err);
+      // Show the server's reason (e.g. "Enter a valid email address...").
+      setError(err.message);
     } finally {
       setLoading(false);
     }
+  };
+
+  const checkInAnother = () => {
+    setPass(null);
+    setFormData({ name: '', contact: '' });
   };
 
   return (
@@ -36,12 +39,12 @@ export default function GuestCheckIn() {
           <h1 className="text-xl font-bold tracking-tight text-white">FASTPASS</h1>
         </div>
         <span className="text-xs font-semibold text-[#00f3ff] px-3 py-1 bg-[#00f3ff]/10 border border-[#00f3ff]/20 rounded-full">
-          SYSTEM READY
+          {liveCount === null ? 'SYSTEM READY' : `${liveCount} CHECKED IN`}
         </span>
       </header>
 
       {/* Main Canvas */}
-      <main className="flex-grow pt-24 pb-12 flex flex-col items-center justify-center px-4">
+      <main className="flex-grow pt-24 pb-28 flex flex-col items-center justify-center px-4">
         <div className="relative w-full max-w-sm overflow-hidden bg-[#1c1b1b] border border-[#3a494b] rounded-xl shadow-2xl transition-all duration-300">
           
           {/* Emissive Side Accent */}
@@ -58,8 +61,9 @@ export default function GuestCheckIn() {
 
               <form onSubmit={handleSubmit} className="space-y-4">
                 <div>
-                  <label className="block text-xs text-[#00f3ff] uppercase font-semibold mb-1">Full Name</label>
+                  <label htmlFor="guest-name" className="block text-xs text-[#00f3ff] uppercase font-semibold mb-1">Full Name</label>
                   <input
+                    id="guest-name"
                     type="text"
                     required
                     placeholder="Alex Mercer"
@@ -70,8 +74,9 @@ export default function GuestCheckIn() {
                 </div>
 
                 <div>
-                  <label className="block text-xs text-[#00f3ff] uppercase font-semibold mb-1">Email / Phone</label>
+                  <label htmlFor="guest-contact" className="block text-xs text-[#00f3ff] uppercase font-semibold mb-1">Email / Phone</label>
                   <input
+                    id="guest-contact"
                     type="text"
                     required
                     placeholder="alex@domain.com"
@@ -80,6 +85,8 @@ export default function GuestCheckIn() {
                     className="w-full bg-[#0e0e0e] border border-[#3a494b] focus:border-[#00f3ff] text-white text-sm px-3 py-2.5 rounded-lg outline-none transition"
                   />
                 </div>
+
+                {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
 
                 <button
                   type="submit"
@@ -99,19 +106,21 @@ export default function GuestCheckIn() {
                     <p className="text-xs text-[#b9cacb] uppercase tracking-wider mb-1">Status</p>
                     <p className="text-sm text-[#00f3ff] font-bold flex items-center gap-2">
                       <span className="w-2 h-2 rounded-full bg-[#00f3ff] animate-pulse"></span>
-                      VALIDATED
+                      CHECKED IN
                     </p>
                   </div>
                   <div className="text-right">
                     <p className="text-xs text-[#b9cacb] uppercase tracking-wider mb-1">Entry Time</p>
-                    <p className="text-sm font-medium text-white">NOW</p>
+                    <p className="text-sm font-medium text-white">
+                      {new Date(pass.timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                    </p>
                   </div>
                 </div>
 
                 <div className="space-y-4 py-2">
                   <div>
                     <p className="text-xs text-[#b9cacb] uppercase tracking-wider mb-1">Zone & Allocation</p>
-                    <p className="text-2xl text-white font-bold tracking-tight">Lounge 01</p>
+                    <p className="text-2xl text-white font-bold tracking-tight">{pass.zone.replace('_', ' ')}</p>
                   </div>
                   <div className="flex justify-between items-end">
                     <div>
@@ -134,11 +143,13 @@ export default function GuestCheckIn() {
                 <div className="relative p-4 bg-white/5 border border-[#3a494b] rounded-lg">
                   <div className="w-40 h-40 bg-white p-2 rounded shadow-inner flex items-center justify-center">
                     <div className="text-black text-center font-bold text-xs border-2 border-black p-2">
-                      [ SCAN AT DOOR ]
+                      [ QR CODE ]
+                      <br />
+                      {pass.passId}
                     </div>
                   </div>
                 </div>
-                <p className="mt-6 text-xs text-[#b9cacb] tracking-[0.2em] uppercase font-medium">Secured Encryption</p>
+                <p className="mt-6 text-xs text-[#b9cacb] tracking-[0.2em] uppercase font-medium">Show this at the door</p>
               </div>
 
               {/* Ticket Footer */}
@@ -148,7 +159,9 @@ export default function GuestCheckIn() {
                   <div className="w-1.5 h-3.5 bg-[#00f3ff]/50 rounded-full"></div>
                   <div className="w-1.5 h-3.5 bg-[#00f3ff]/20 rounded-full"></div>
                 </div>
-                <p className="text-xs text-[#b9cacb] font-semibold">PRIORITY LEVEL 05</p>
+                <button onClick={checkInAnother} className="text-xs text-[#00f3ff] font-semibold hover:underline">
+                  Check in another guest
+                </button>
               </div>
             </div>
           )}
